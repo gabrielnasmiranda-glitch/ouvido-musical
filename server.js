@@ -69,6 +69,27 @@ function sendJson(res, status, dados) {
   res.end(JSON.stringify(dados));
 }
 
+
+function definirCookieSessao(res, token) {
+  res.setHeader(
+    "Set-Cookie",
+    `om_session=${token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=604800`
+  );
+}
+
+function lerCookie(req, nome) {
+  const cookies = req.headers.cookie || "";
+
+  const cookieEncontrado = cookies
+    .split(";")
+    .map(cookie => cookie.trim())
+    .find(cookie => cookie.startsWith(`${nome}=`));
+
+  return cookieEncontrado
+    ? cookieEncontrado.slice(nome.length + 1)
+    : "";
+}
+
 function readJson(req) {
   return new Promise((resolve, reject) => {
     let body = "";
@@ -90,15 +111,20 @@ function readJson(req) {
 }
 
 async function handleApi(req, res, url) {
+
   if (url === "/api/register" && req.method === "POST") {
     const dados = await readJson(req);
     const username = String(dados.username || "").trim();
     const password = String(dados.password || "");
+
     if (!username || !password) {
       return sendJson(res, 400, { error: "Informe usuario e senha." });
     }
+
     if (username.length > 50) {
-      return sendJson(res, 400, { error: "Usuario deve ter no maximo 50 caracteres." });
+      return sendJson(res, 400, {
+        error: "Usuario deve ter no maximo 50 caracteres."
+      });
     }
 
     if (password.length < 8) {
@@ -106,53 +132,53 @@ async function handleApi(req, res, url) {
         error: "A senha deve ter pelo menos 8 caracteres."
       });
     }
-    
+
     if (password.length > 128) {
       return sendJson(res, 400, {
         error: "A senha deve ter no maximo 128 caracteres."
       });
     }
-  const client = await pool.connect();
-  
-  try {
-    await client.query("BEGIN");
-  
-    const result = await client.query(
-      `INSERT INTO users (username, password_hash, is_admin)
-       VALUES ($1, $2, 0)
-       RETURNING id`,
-      [username, hashPassword(password)]
-    );
-  
-    await client.query(
-      "INSERT INTO scores (user_id, scores_json) VALUES ($1, '{}')",
-      [result.rows[0].id]
-    );
-  
-    await client.query("COMMIT");
-  
-    return sendJson(res, 201, { usuario: username });
-  
-  } catch (error) {
+
+    const client = await pool.connect();
+
     try {
-      await client.query("ROLLBACK");
-    } catch (rollbackError) {
-      console.error("Erro ao desfazer cadastro:", rollbackError);
+      await client.query("BEGIN");
+
+      const result = await client.query(
+        `INSERT INTO users (username, password_hash, is_admin)
+         VALUES ($1, $2, 0)
+         RETURNING id`,
+        [username, hashPassword(password)]
+      );
+
+      await client.query(
+        "INSERT INTO scores (user_id, scores_json) VALUES ($1, '{}')",
+        [result.rows[0].id]
+      );
+
+      await client.query("COMMIT");
+
+      return sendJson(res, 201, { usuario: username });
+
+    } catch (error) {
+      try {
+        await client.query("ROLLBACK");
+      } catch (rollbackError) {
+        console.error("Erro ao desfazer cadastro:", rollbackError);
+      }
+
+      if (error.code === "23505") {
+        return sendJson(res, 409, {
+          error: "Esse usuario ja existe."
+        });
+      }
+
+      throw error;
+
+    } finally {
+      client.release();
     }
-  
-    if (error.code === "23505") {
-      return sendJson(res, 409, { error: "Esse usuario ja existe." });
-    }
-  
-    throw error;
   }
-  
-    throw error;
-  
-  } finally {
-    client.release();
-  }
-}
 
   if (url === "/api/login" && req.method === "POST") {
     const dados = await readJson(req);
@@ -189,19 +215,62 @@ async function handleApi(req, res, url) {
        VALUES ($1, $2, $3)`,
       [tokenHash, user.id, expiracao]
     );
+    definirCookieSessao(res, token);
+    
     return sendJson(res, 200, {
-      token,
       usuario: user.username,
       isAdmin: Boolean(user.is_admin),
       placares: score ? score.scores_json : {},
     });
   }
+  
+  if (url === "/api/me" && req.method === "GET") {
+    const token = lerCookie(req, "om_session");
+
+    if (!token || !/^[a-f0-9]{64}$/i.test(token)) {
+      return sendJson(res, 401, {
+        error: "Nenhuma sessao ativa."
+      });
+    }
+
+    const tokenHash = crypto
+      .createHash("sha256")
+      .update(token)
+      .digest("hex");
+
+    const resultado = await pool.query(
+      `SELECT
+         users.username,
+         users.is_admin,
+         scores.scores_json
+       FROM sessions
+       JOIN users ON users.id = sessions.user_id
+       LEFT JOIN scores ON scores.user_id = users.id
+       WHERE sessions.token_hash = $1
+       AND sessions.expires_at > CURRENT_TIMESTAMP`,
+      [tokenHash]
+    );
+
+    const user = resultado.rows[0];
+
+    if (!user) {
+      return sendJson(res, 401, {
+        error: "Sessao expirada. Entre novamente."
+      });
+    }
+
+    return sendJson(res, 200, {
+      usuario: user.username,
+      isAdmin: Boolean(user.is_admin),
+      placares: user.scores_json || {}
+    });
+  }
+
 
   const matchScores = url.match(/^\/api\/users\/([^/]+)\/scores$/);
   if (matchScores && req.method === "PUT") {
     const username = decodeURIComponent(matchScores[1]);
-    const authorization = req.headers.authorization || "";
-    const token = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
+    const token = lerCookie(req, "om_session");
     if (!token) {
       return sendJson(res, 401, {
         error: "Sessao expirada. Entre novamente."

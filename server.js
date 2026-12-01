@@ -1,30 +1,45 @@
 const http = require("http");
 const fs = require("fs");
 const path = require("path");
-const crypto = require("crypto");
-const { DatabaseSync } = require("node:sqlite");
+const crypto = require("crypto")
 
-const dataDir = path.join(__dirname, "data");
-fs.mkdirSync(dataDir, { recursive: true });
-const db = new DatabaseSync(path.join(dataDir, "ouvido-musical.db"));
-const sessoes = new Map();
+const { Pool } = require("pg");
 
-db.exec(`
-  PRAGMA foreign_keys = ON;
-  CREATE TABLE IF NOT EXISTS users (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    username TEXT NOT NULL COLLATE NOCASE UNIQUE,
-    password_hash TEXT NOT NULL,
-    is_admin INTEGER NOT NULL DEFAULT 0,
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
-  );
-  CREATE TABLE IF NOT EXISTS scores (
-    user_id INTEGER PRIMARY KEY,
-    scores_json TEXT NOT NULL DEFAULT '{}',
-    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
-  );
-`);
+const pool = new Pool({
+  connectionString: process.env.DATABASE_URL,
+  ssl: {
+    rejectUnauthorized: false
+  }
+});
+
+async function criarTabelas() {
+  await pool.query(`
+    CREATE TABLE IF NOT EXISTS users (
+      id INTEGER GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+      username TEXT NOT NULL UNIQUE,
+      password_hash TEXT NOT NULL,
+      is_admin INTEGER NOT NULL DEFAULT 0,
+      created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS users_username_lower_unique
+    ON users (LOWER(username));
+
+    CREATE TABLE IF NOT EXISTS scores (
+      user_id INTEGER PRIMARY KEY,
+      scores_json JSONB NOT NULL DEFAULT '{}',
+      updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    CREATE TABLE IF NOT EXISTS sessions (
+      token_hash TEXT PRIMARY KEY,
+      user_id INTEGER NOT NULL,
+      expires_at TIMESTAMP NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+  `);
+}
 
 function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
   const hash = crypto.scryptSync(password, salt, 64).toString("hex");
@@ -33,16 +48,17 @@ function hashPassword(password, salt = crypto.randomBytes(16).toString("hex")) {
 
 function checkPassword(password, stored) {
   const [salt, hash] = String(stored).split(":");
-  if (!salt || !hash) return false;
-  const calculated = crypto.scryptSync(password, salt, 64).toString("hex");
-  return crypto.timingSafeEqual(Buffer.from(hash, "hex"), Buffer.from(calculated, "hex"));
-}
 
-const admin = db.prepare("SELECT id FROM users WHERE username = ?").get("adm");
-if (!admin) {
-  db.prepare(
-    "INSERT INTO users (username, password_hash, is_admin) VALUES (?, ?, 1)"
-  ).run("adm", hashPassword("adm123"));
+  if (!salt || !hash || !/^[a-f0-9]{128}$/i.test(hash)) {
+    return false;
+  }
+
+  const calculated = crypto.scryptSync(password, salt, 64).toString("hex");
+
+  return crypto.timingSafeEqual(
+    Buffer.from(hash, "hex"),
+    Buffer.from(calculated, "hex")
+  );
 }
 
 function sendJson(res, status, dados) {
@@ -84,42 +100,100 @@ async function handleApi(req, res, url) {
     if (username.length > 50) {
       return sendJson(res, 400, { error: "Usuario deve ter no maximo 50 caracteres." });
     }
-    try {
-      const result = db.prepare(
-        "INSERT INTO users (username, password_hash, is_admin) VALUES (?, ?, 0)"
-      ).run(username, hashPassword(password));
-      db.prepare(
-        "INSERT INTO scores (user_id, scores_json) VALUES (?, '{}')"
-      ).run(result.lastInsertRowid);
-      return sendJson(res, 201, { usuario: username });
-    } catch (error) {
-      if (String(error).includes("UNIQUE")) {
-        return sendJson(res, 409, { error: "Esse usuario ja existe." });
-      }
-      throw error;
+
+    if (password.length < 8) {
+      return sendJson(res, 400, {
+        error: "A senha deve ter pelo menos 8 caracteres."
+      });
     }
+    
+    if (password.length > 128) {
+      return sendJson(res, 400, {
+        error: "A senha deve ter no maximo 128 caracteres."
+      });
+    }
+  const client = await pool.connect();
+  
+  try {
+    await client.query("BEGIN");
+  
+    const result = await client.query(
+      `INSERT INTO users (username, password_hash, is_admin)
+       VALUES ($1, $2, 0)
+       RETURNING id`,
+      [username, hashPassword(password)]
+    );
+  
+    await client.query(
+      "INSERT INTO scores (user_id, scores_json) VALUES ($1, '{}')",
+      [result.rows[0].id]
+    );
+  
+    await client.query("COMMIT");
+  
+    return sendJson(res, 201, { usuario: username });
+  
+  } catch (error) {
+    try {
+      await client.query("ROLLBACK");
+    } catch (rollbackError) {
+      console.error("Erro ao desfazer cadastro:", rollbackError);
+    }
+  
+    if (error.code === "23505") {
+      return sendJson(res, 409, { error: "Esse usuario ja existe." });
+    }
+  
+    throw error;
   }
+  
+    throw error;
+  
+  } finally {
+    client.release();
+  }
+}
 
   if (url === "/api/login" && req.method === "POST") {
     const dados = await readJson(req);
     const username = String(dados.username || "").trim();
     const password = String(dados.password || "");
-    const user = db.prepare(
-      "SELECT id, username, password_hash, is_admin FROM users WHERE username = ?"
-    ).get(username);
+    const resultadoUser = await pool.query(
+      `SELECT id, username, password_hash, is_admin
+       FROM users
+       WHERE LOWER(username) = LOWER($1)`,
+      [username]
+    );
+    
+    const user = resultadoUser.rows[0];
     if (!user || !checkPassword(password, user.password_hash)) {
       return sendJson(res, 401, { error: "Usuario ou senha invalidos." });
     }
-    const score = db.prepare(
-      "SELECT scores_json FROM scores WHERE user_id = ?"
-    ).get(user.id);
+    const resultadoScore = await pool.query(
+      "SELECT scores_json FROM scores WHERE user_id = $1",
+      [user.id]
+    );
+    
+    const score = resultadoScore.rows[0];
     const token = crypto.randomBytes(32).toString("hex");
-    sessoes.set(token, user.id);
+
+    const tokenHash = crypto
+    .createHash("sha256")
+    .update(token)
+    .digest("hex");
+
+    const expiracao = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    
+    await pool.query(
+      `INSERT INTO sessions (token_hash, user_id, expires_at)
+       VALUES ($1, $2, $3)`,
+      [tokenHash, user.id, expiracao]
+    );
     return sendJson(res, 200, {
       token,
       usuario: user.username,
       isAdmin: Boolean(user.is_admin),
-      placares: score ? JSON.parse(score.scores_json) : {},
+      placares: score ? score.scores_json : {},
     });
   }
 
@@ -128,23 +202,54 @@ async function handleApi(req, res, url) {
     const username = decodeURIComponent(matchScores[1]);
     const authorization = req.headers.authorization || "";
     const token = authorization.startsWith("Bearer ") ? authorization.slice(7) : "";
-    if (!token || !sessoes.has(token)) {
-      return sendJson(res, 401, { error: "Sessao expirada. Entre novamente." });
+    if (!token) {
+      return sendJson(res, 401, {
+        error: "Sessao expirada. Entre novamente."
+      });
     }
+    
+    const tokenHash = crypto
+      .createHash("sha256")
+      .update(token)
+      .digest("hex");
+    
+    const resultadoSessao = await pool.query(
+      `SELECT user_id
+       FROM sessions
+       WHERE token_hash = $1
+       AND expires_at > CURRENT_TIMESTAMP`,
+      [tokenHash]
+    );
+    
+    const sessao = resultadoSessao.rows[0];
+    
+    if (!sessao) {
+      return sendJson(res, 401, {
+        error: "Sessao expirada. Entre novamente."
+      });
+    }
+    
     const dados = await readJson(req);
-    const user = db.prepare("SELECT id FROM users WHERE username = ?").get(username);
+    const resultadoUser = await pool.query(
+      "SELECT id FROM users WHERE LOWER(username) = LOWER($1)",
+      [username]
+    );
+    
+    const user = resultadoUser.rows[0];
     if (!user) return sendJson(res, 404, { error: "Usuario nao encontrado." });
-    if (sessoes.get(token) !== user.id) {
-      return sendJson(res, 403, { error: "Voce nao pode alterar este usuario." });
+    
+    if (sessao.user_id !== user.id) {
+      return sendJson(res, 403, {
+        error: "Voce nao pode alterar este usuario."
+      });
     }
-
-    db.prepare(`
+    await pool.query(`
       INSERT INTO scores (user_id, scores_json, updated_at)
-      VALUES (?, ?, CURRENT_TIMESTAMP)
+      VALUES ($1, $2, CURRENT_TIMESTAMP)
       ON CONFLICT(user_id) DO UPDATE SET
-        scores_json = excluded.scores_json,
+        scores_json = EXCLUDED.scores_json,
         updated_at = CURRENT_TIMESTAMP
-    `).run(user.id, JSON.stringify(dados.placares || {}));
+    `, [user.id, JSON.stringify(dados.placares || {})]);
     return sendJson(res, 200, { ok: true });
   }
 
@@ -160,36 +265,61 @@ const tipos = {
   ".svg": "image/svg+xml",
 };
 
-http
-  .createServer(async (req, res) => {
-    const url = req.url.split("?")[0];
-    if (url.startsWith("/api/")) {
+async function iniciarServidor() {
+  try {
+    await criarTabelas();
+
+    console.log("Tabelas criadas com sucesso!");
+
+    http.createServer(async (req, res) => {
+      const url = req.url.split("?")[0];
+      if (url.startsWith("/api/")) {
+        try {
+          const handled = await handleApi(req, res, url);
+          if (handled !== false) return;
+        } catch (error) {
+          console.error(error);
+          if (!res.headersSent) sendJson(res, 500, { error: "Erro interno do servidor." });
+          return;
+        }
+      }
+      let caminhoDecodificado;
+      
       try {
-        const handled = await handleApi(req, res, url);
-        if (handled !== false) return;
-      } catch (error) {
-        console.error(error);
-        if (!res.headersSent) sendJson(res, 500, { error: "Erro interno do servidor." });
-        return;
+        caminhoDecodificado = decodeURIComponent(url);
+      } catch {
+        res.writeHead(400);
+        return res.end("URL invalida");
       }
-    }
-    const nome = url === "/" ? "/index.html" : url;
-    const arquivo = path.join(__dirname, path.normalize(nome));
-
-    if (!arquivo.startsWith(__dirname)) {
-      res.writeHead(403);
-      return res.end("Acesso negado");
-    }
-
-    fs.readFile(arquivo, (erro, dados) => {
-      if (erro) {
-        res.writeHead(404);
-        return res.end("Arquivo não encontrado");
+      
+      const nome = caminhoDecodificado === "/" ? "/index.html" : caminhoDecodificado;
+      
+      const arquivo = path.resolve(__dirname, "." + nome);
+      const caminhoRelativo = path.relative(__dirname, arquivo);
+      
+      if (caminhoRelativo.startsWith("..") || path.isAbsolute(caminhoRelativo)) {
+        res.writeHead(403);
+        return res.end("Acesso negado");
       }
-      res.writeHead(200, {
-        "Content-Type": tipos[path.extname(arquivo)] || "application/octet-stream",
+  
+      fs.readFile(arquivo, (erro, dados) => {
+        if (erro) {
+          res.writeHead(404);
+          return res.end("Arquivo não encontrado");
+        }
+        res.writeHead(200, {
+          "Content-Type": tipos[path.extname(arquivo)] || "application/octet-stream",
+        });
+        res.end(dados);
       });
-      res.end(dados);
+    }).listen(process.env.PORT || 8080, () => {
+      console.log("Servidor iniciado!");
     });
-  })
-  .listen(8080, () => console.log("App em http://localhost:8080"));
+
+    } catch (error) {
+    console.error("Erro ao iniciar o servidor:", error);
+    process.exit(1);
+  }
+}
+  
+iniciarServidor();

@@ -295,7 +295,8 @@ async function handleApi(req, res, url) {
   if (matchScores && req.method === "PUT") {
     const username = decodeURIComponent(matchScores[1]);
     const token = lerCookie(req, "om_session");
-    if (!token) {
+    
+    if (!token || !/^[a-f0-9]{64}$/i.test(token)) {
       return sendJson(res, 401, {
         error: "Sessao expirada. Entre novamente."
       });
@@ -358,6 +359,14 @@ const tipos = {
   ".svg": "image/svg+xml",
 };
 
+const arquivosPublicos = new Set([
+  "index.html",
+  "app.js",
+  "audio.js",
+  "exercicios.js",
+  "style.css",
+]);
+
 async function iniciarServidor() {
   try {
     await criarTabelas();
@@ -385,15 +394,16 @@ async function iniciarServidor() {
         return res.end("URL invalida");
       }
       
-      const nome = caminhoDecodificado === "/" ? "/index.html" : caminhoDecodificado;
+      const nomeArquivo = caminhoDecodificado === "/"
+        ? "index.html"
+        : caminhoDecodificado.replace(/^\/+/, "");
       
-      const arquivo = path.resolve(__dirname, "." + nome);
-      const caminhoRelativo = path.relative(__dirname, arquivo);
-      
-      if (caminhoRelativo.startsWith("..") || path.isAbsolute(caminhoRelativo)) {
-        res.writeHead(403);
-        return res.end("Acesso negado");
+      if (!arquivosPublicos.has(nomeArquivo)) {
+        res.writeHead(404);
+        return res.end("Arquivo nao encontrado");
       }
+      
+      const arquivo = path.join(__dirname, nomeArquivo);
   
       fs.readFile(arquivo, (erro, dados) => {
         if (erro) {

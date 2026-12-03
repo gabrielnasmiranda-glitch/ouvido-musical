@@ -394,55 +394,81 @@ function atualizarProgresso() {
   pProgressoTexto.textContent = "Questão " + rodada.numero + " de " + QUESTOES_POR_RODADA;
 }
 
+
 function registrarResposta(acertou) {
   const p = placares[exercicioAtual.id] || placarVazio();
   const pTom = exercicioAtual.modulo === "funcoes-harmonicas"
     ? placarDoTom(exercicioAtual.id, exercicioAtual.tonicaSelecionada)
-    : p;
+    : null;
+
   rodada.respondidas++;
 
   if (acertou) {
     p.acertos++;
-    pTom.acertos++;
+    if (pTom) pTom.acertos++;
+
     rodada.acertos++;
     rodada.sequencia++;
-    if (rodada.sequencia > rodada.melhorSequencia) rodada.melhorSequencia = rodada.sequencia;
-    if (rodada.sequencia > p.melhorSequencia) p.melhorSequencia = rodada.sequencia;
-    if (rodada.sequencia > pTom.melhorSequencia) pTom.melhorSequencia = rodada.sequencia;
+
+    if (rodada.sequencia > rodada.melhorSequencia) {
+      rodada.melhorSequencia = rodada.sequencia;
+    }
+
+    if (rodada.sequencia > p.melhorSequencia) {
+      p.melhorSequencia = rodada.sequencia;
+    }
+
+    if (pTom && rodada.sequencia > pTom.melhorSequencia) {
+      pTom.melhorSequencia = rodada.sequencia;
+    }
   } else {
     p.erros++;
-    pTom.erros++;
+    if (pTom) pTom.erros++;
+
     rodada.erros++;
     rodada.sequencia = 0;
   }
 
-  if (rodada.respondidas >= QUESTOES_POR_RODADA) concluirRodada();
+  if (rodada.respondidas >= QUESTOES_POR_RODADA) {
+    concluirRodada();
+  }
 
   salvarPlacares();
   mostrarPlacar();
   atualizarProgresso();
 }
 
+
 function concluirRodada() {
   const p = placares[exercicioAtual.id] || placarVazio();
   const pTom = exercicioAtual.modulo === "funcoes-harmonicas"
     ? placarDoTom(exercicioAtual.id, exercicioAtual.tonicaSelecionada)
-    : p;
+    : null;
+
   const pct = porcentagemDe(rodada.acertos, rodada.respondidas);
 
   rodada.porcentagem = pct;
   rodada.novoRecorde = p.rodadas > 0 && pct > p.melhorRodada;
+
   p.rodadas++;
   p.ultimaTentativa = new Date().toISOString();
   p.ultimaPercentual = pct;
   p.concluido = pct >= 80;
-  if (pct > p.melhorRodada) p.melhorRodada = pct;
 
-  pTom.rodadas++;
-  pTom.ultimaTentativa = new Date().toISOString();
-  pTom.ultimaPercentual = pct;
-  pTom.concluido = pct >= 80;
-  if (pct > pTom.melhorRodada) pTom.melhorRodada = pct;
+  if (pct > p.melhorRodada) {
+    p.melhorRodada = pct;
+  }
+
+  if (pTom) {
+    pTom.rodadas++;
+    pTom.ultimaTentativa = new Date().toISOString();
+    pTom.ultimaPercentual = pct;
+    pTom.concluido = pct >= 80;
+
+    if (pct > pTom.melhorRodada) {
+      pTom.melhorRodada = pct;
+    }
+  }
 
   rodada.concluida = true;
   atualizarEstadoAtividade();

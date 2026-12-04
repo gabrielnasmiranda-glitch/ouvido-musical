@@ -93,14 +93,24 @@ function lerCookie(req, nome) {
 function readJson(req) {
   return new Promise((resolve, reject) => {
     let body = "";
+    let excedeuLimite = false;
+
     req.on("data", (chunk) => {
+      if (excedeuLimite) return;
+
       body += chunk;
-      if (body.length > 2_000_000) {
-        reject(new Error("Corpo da requisicao excede o limite."));
-        req.destroy();
+
+      if (Buffer.byteLength(body, "utf8") > 2_000_000) {
+        excedeuLimite = true;
+        const erro = new Error("Corpo da requisicao excede o limite.");
+        erro.statusCode = 413;
+        reject(erro);
       }
     });
+
     req.on("end", () => {
+      if (excedeuLimite) return;
+
       try {
         resolve(body ? JSON.parse(body) : {});
       } catch (error) {
@@ -432,9 +442,20 @@ async function iniciarServidor() {
     });
 
     } catch (error) {
-    console.error("Erro ao iniciar o servidor:", error);
-    process.exit(1);
+    console.error(error);
+  
+    if (!res.headersSent) {
+      const status = error.statusCode || (error instanceof SyntaxError ? 400 : 500);
+  
+      const mensagem = status === 400
+        ? "JSON invalido."
+        : status === 413
+          ? "Corpo da requisicao excede o limite."
+          : "Erro interno do servidor.";
+      sendJson(res, status, { error: mensagem });
+    }
+  
+    return;
   }
-}
   
 iniciarServidor();

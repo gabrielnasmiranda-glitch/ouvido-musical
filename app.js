@@ -379,7 +379,6 @@ function atualizarEstadoAtividade() {
   const p = placares[exercicioAtual.id] || placarVazio();
   p.concluido = p.melhorRodada >= 80;
   p.perfeito = p.rodadas > 0 && p.erros === 0 && p.melhorRodada >= 80;
-  p.ultimaPercentual = p.rodadas > 0 ? p.melhorRodada : 0;
   placares[exercicioAtual.id] = p;
   atualizarProgressoGeral();
   salvarPlacares();
@@ -431,9 +430,9 @@ function registrarResposta(acertou) {
 
   if (rodada.respondidas >= QUESTOES_POR_RODADA) {
     concluirRodada();
+  } else {
+    salvarPlacares();
   }
-
-  salvarPlacares();
   mostrarPlacar();
   atualizarProgresso();
 }

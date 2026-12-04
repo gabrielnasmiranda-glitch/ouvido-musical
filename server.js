@@ -337,13 +337,25 @@ async function handleApi(req, res, url) {
         error: "Voce nao pode alterar este usuario."
       });
     }
+
+    if (
+      !dados ||
+      typeof dados.placares !== "object" ||
+      dados.placares === null ||
+      Array.isArray(dados.placares)
+    ) {
+      return sendJson(res, 400, {
+        error: "Formato de placares invalido."
+      });
+    }
+    
     await pool.query(`
       INSERT INTO scores (user_id, scores_json, updated_at)
       VALUES ($1, $2, CURRENT_TIMESTAMP)
       ON CONFLICT(user_id) DO UPDATE SET
         scores_json = EXCLUDED.scores_json,
         updated_at = CURRENT_TIMESTAMP
-    `, [user.id, JSON.stringify(dados.placares || {})]);
+    `, [user.id, JSON.stringify(dados.placares)]);
     return sendJson(res, 200, { ok: true });
   }
 
